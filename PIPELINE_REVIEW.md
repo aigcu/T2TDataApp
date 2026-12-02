@@ -1,6 +1,7 @@
 # EEG → Word Pipeline: Walkthrough & Problem Check
 
-Rough notes, written 2026-11-18 against `main` @ `837139d`. They cover the backend pipeline
+Rough notes, written 2026-11-18 against `main` @ `837139d`, updated 2026-12-01 against `a36f6db`
+(see §7 for what changed). They cover the backend pipeline
 (`backend/`) and the standalone notebook (`SimEEgN_LTSM_Train (1).ipynb`).
 
 > **About the issue:** I couldn't open the GitHub issue. `aigcu/T2TDataApp` is private and `gh`
@@ -41,11 +42,12 @@ Notes:
 - The event clock (browser) and the EEG clock (BrainFlow on the server host) are different clocks. On one machine they agree closely. In Docker or with a remote browser, the offset and network latency shift every label window.
 
 ### 1b. CSV → training samples
-`RealEEGDataset._load_csv`, `backend/model.py:421-498`
+`RealEEGDataset._load_csv`, `backend/model.py:423-500`
 - Skips metadata up to the first blank line, then finds the `event,` header.
 - Walks the rows **in file order**. `word_start` opens a buffer keyed by (word, trial). Each `eeg_sample` row is appended to every open buffer. `word_end` closes the buffer and turns it into a sample.
 - Windows with fewer than 5 rows or an unknown word are dropped. Labels come from the word *name* (`WORD_NAME_TO_ID`), not the app's 0-based `word_id`, which is correct.
 - Each window becomes a (16, N) array with N ≈ 625. It is preprocessed (§2), resampled to 256, and stored as (tensor, label) in RAM.
+- **Before `1b2b3b6` this step crashed.** `filtfilt` returns a float64 array with a negative stride, and `torch.from_numpy` (`model.py:493`) rejects negative strides. Any window that survived artifact rejection raised an error, the training loop caught it, and the run ended with status ERROR. The fix copies the array to a contiguous float32 array (`model.py:419-421`).
 
 ### 1c. CSV → prediction windows (separate implementation)
 `TrainingService.predict_session`, `backend/services/training_service.py:519-585`
@@ -55,7 +57,7 @@ Notes:
 ### 1d. Notebook loader
 Notebook cell 0, class `RealEEGDataset` (a different class from the backend one):
 - Selects by timestamp like `predict_session`, with no preprocessing.
-- Looks in `backend/data/sessions` relative to the notebook's CWD. The saved output shows **no real CSVs were found, so it trained on simulated data.**
+- Looks in `backend/data/sessions` relative to the notebook's CWD. The output of my local run shows **no real CSVs were found, so it trained on simulated data.** These outputs are only in the uncommitted local copy. The committed notebook has no outputs.
 
 ---
 
@@ -68,7 +70,7 @@ Notebook cell 0, class `RealEEGDataset` (a different class from the backend one)
 4. Artifact rejection: drop the whole window if any sample on any channel exceeds ±100 µV.
 5. If scipy is missing, the function silently returns the raw data.
 
-Then `F.interpolate(..., size=256, mode="linear")`, `model.py:490-493`.
+Then `F.interpolate(..., size=256, mode="linear")`, `model.py:492-495`.
 - 625 → 256 samples means an **effective sampling rate of 51.2 Hz** (Nyquist 25.6 Hz). Linear interpolation has no anti-aliasing filter, so 25–40 Hz content from the passband aliases.
 
 Augmentation, applied per batch during training only (`EEGAugmentation`, `model.py:312-371`):
@@ -107,7 +109,7 @@ Augmentation, applied per batch during training only (`EEGAugmentation`, `model.
 |---|---|
 | `GET /api/session/{id}/predict` | `backend/main.py:283-292` |
 | Window extraction (timestamp-based, **no preprocessing**) | `training_service.py:519-585` |
-| `predict_word`: resample to 256, softmax, argmax over classes 1–10 | `backend/model.py:648-681` |
+| `predict_word`: resample to 256, softmax, argmax over classes 1–10 | `backend/model.py:650-683` |
 | UI: compares `predicted` vs `word` and shows a per-row match | `Frontend/src/components/ModelDashboard.tsx:92-146` |
 | Load a different checkpoint: `POST /api/model/load/{name}` | `main.py:258-264`, `training_service.py:500-515` |
 
@@ -123,7 +125,7 @@ Each item is labelled **Verified** (I ran it), **Code** (confirmed by reading th
 ### 🔴 Critical: predictions are meaningless or broken
 
 1. **Prediction crashes on GPU, and every row shows `<error>`.** *Verified.*
-   `predict_word` never moves the input to the model's device (`model.py:665-672`). With CUDA available (it is on this machine), the model lives on `cuda:0`. The call raises `RuntimeError: Expected all tensors to be on the same device…`, and the bare `except` at `training_service.py:570-571` turns it into `"<error>", 0.0` for every word.
+   `predict_word` never moves the input to the model's device (`model.py:667-674`). With CUDA available (it is on this machine), the model lives on `cuda:0`. The call raises `RuntimeError: Expected all tensors to be on the same device…`, and the bare `except` at `training_service.py:570-571` turns it into `"<error>", 0.0` for every word.
    *Fix:* `eeg_tensor = eeg_tensor.to(next(model.parameters()).device)`.
 
 2. **Preprocessing at prediction doesn't match training.** *Verified.*
@@ -131,13 +133,14 @@ Each item is labelled **Verified** (I ran it), **Code** (confirmed by reading th
    *Fix:* one shared `extract_windows(csv) → preprocess → resample` function used by both training and prediction.
 
 3. **Window selection differs between training and prediction.** *Code.*
-   Training buffers by file order (`model.py:444-498`). Prediction selects by `relative_time_ms` (`training_service.py:555-558`). Because EEG is written in batches (§1a), the two give different sample sets for the same word.
+   Training buffers by file order (`model.py:446-500`). Prediction selects by `relative_time_ms` (`training_service.py:555-558`). Because EEG is written in batches (§1a), the two give different sample sets for the same word.
 
 4. **The current best model is at chance level.** *Verified.*
    `model_best.pth` has `best_val_loss = 2.334` (epoch 34), and `model_latest.pth` is at epoch 58 with no improvement after that. For 10 balanced classes, chance-level cross-entropy is ln 10 = 2.303, or about 2.40 with smoothing over 11 outputs. The model has learned roughly nothing.
+   **This doesn't show that the preprocessed real-data pipeline fails.** Because of the crash described in §1b, these checkpoints could only have come from simulated data (every window rejected, or no windows) or from raw, unfiltered data (scipy missing, so preprocessing was skipped). Real data has never been trained through the full pipeline. Retrain after `1b2b3b6` before drawing conclusions.
 
 5. **Training silently falls back to simulated data.** *Code.*
-   If the selected sessions produce zero windows (no EEG, all rejected, or scipy missing plus a bad parse), the run trains on `SimulatedEEGDataset` and **overwrites `model_best.pth` and `model_latest.pth`** (`training_service.py:248-252`). The UI isn't told. This could explain the near-chance checkpoint.
+   If the selected sessions produce zero windows (no EEG, all rejected, or scipy missing plus a bad parse), the run trains on `SimulatedEEGDataset` and **overwrites `model_best.pth` and `model_latest.pth`** (`training_service.py:248-252`). The UI isn't told. This could explain the near-chance checkpoint. Before `1b2b3b6`, a real-data run that kept any windows crashed instead (§1b), so the committed checkpoints come from either this fallback or from unpreprocessed data.
    *Fix:* fail the run, or at least report `data_source: "simulated"` in the status.
 
 ### 🟠 High: data and labels
@@ -166,10 +169,10 @@ Each item is labelled **Verified** (I ran it), **Code** (confirmed by reading th
 
 ### 🟡 Medium: correctness and robustness
 
-12. **`DELETE /api/model/checkpoints/{name}` always fails with a 500.** *Code (grep: no `def delete_checkpoint` anywhere in `backend/`).* `main.py:266-272` calls `training_service.delete_checkpoint()`, which doesn't exist on `TrainingService`, so it raises `AttributeError`. This is the half-done work from the "Starting delete function" commit. When implementing it, reuse the path-traversal guard from `load_checkpoint_by_name`, and refuse to delete `model_best.pth` and `model_latest.pth` while training is running.
+12. ✅ **Mostly fixed in `a2a6243`.** ~~`DELETE /api/model/checkpoints/{name}` always fails with a 500.~~ `TrainingService.delete_checkpoint` (`training_service.py:602-610`) now exists. It rejects path traversal and non-`.pth` names, and `main.py:266-272` returns a 404 for a bad or missing name. The UI has Delete buttons for checkpoints and sessions (`ModelDashboard.tsx`). **Still missing:** the backend will delete `model_best.pth` or `model_latest.pth` during a training run. Only the frontend prevents this, by disabling the button while training. Add a backend check that holds `_lock`.
 
 13. **Loading the legacy checkpoint silently does nothing.** *Verified.*
-    `backend/model_checkpoint.pth` is the notebook's LSTM checkpoint (keys `feature_extractor.*`, epoch 99). Loading it into the Conformer with `strict=False` matches 0 of 151 keys, yet `load_checkpoint` still returns `epoch+1` as if it succeeded (`model.py:578-599`). The same happens through `POST /api/model/load/model_checkpoint.pth`, which leaves you with a random model presented as loaded.
+    `backend/model_checkpoint.pth` is the notebook's LSTM checkpoint (keys `feature_extractor.*`, epoch 99). Loading it into the Conformer with `strict=False` matches 0 of 151 keys, yet `load_checkpoint` still returns `epoch+1` as if it succeeded (`model.py:580-601`). The same happens through `POST /api/model/load/model_checkpoint.pth`, which leaves you with a random model presented as loaded.
     *Fix:* check `missing_keys` and reject checkpoints that load (nearly) nothing.
 
 14. **Weights and epoch counter come from different files.** *Code.* On startup the weights load from `model_best` (epoch 34), but `start_epoch` for naming is read from `model_latest` (epoch 58) (`training_service.py:319-320`). Resumed runs continue from the best weights while the numbering continues from latest. Each run also reinitialises the optimizer, so the optimizer and scheduler state saved in the checkpoint is never used.
@@ -177,7 +180,7 @@ Each item is labelled **Verified** (I ran it), **Code** (confirmed by reading th
 15. **Prediction and checkpoint loading race the training thread.** *Code.*
     `predict_word` calls `model.eval()` on the shared model. If it runs mid-epoch, the rest of that epoch trains with dropout and BatchNorm updates off, because `train()` is only called at epoch start and after validation. `load_checkpoint_by_name` can also swap weights under a running training loop. Neither path takes `_lock`.
 
-16. **Polling the status endpoint is expensive.** *Code.* `get_status_dict` calls `list_checkpoints()`, which runs `torch.load` on **every** `.pth` file (12 here, about 6 MB each) on every request (`training_service.py:480-498`).
+16. **Polling the status endpoint is expensive.** *Code.* `get_status_dict` calls `list_checkpoints()`, which runs `torch.load` on **every** `.pth` file (14 here, about 6 MB each) on every request (`training_service.py:480-498`).
 
 17. **`predict_session` runs in O(words × all EEG rows)** and parses floats repeatedly (`training_service.py:555-558`). For a 100-trial session that is about 875 k rows × 1000 words, so the request will hang. Sort once and bisect.
 
@@ -185,14 +188,14 @@ Each item is labelled **Verified** (I ran it), **Code** (confirmed by reading th
 
 19. **Class 0 is in the output head and gets smoothing mass**, and training accuracy takes argmax over all 11 classes while prediction excludes class 0. *Code.* Minor. The head should just have 10 outputs.
 
-20. **Unclosed buffers grow until end of file.** *Code.* If a session ends mid-word (no `word_end`), that word's buffer collects every remaining EEG row and is never emitted (`model.py:450-473`).
+20. **Unclosed buffers grow until end of file.** *Code.* If a session ends mid-word (no `word_end`), that word's buffer collects every remaining EEG row and is never emitted (`model.py:452-475`).
 
 ### 🔵 Housekeeping
 
-21. **12 `.pth` files (about 6.6 MB each) are committed in `backend/`,** and the notebook wrote another `model_checkpoint.pth` (epoch 379) into the repo root, currently untracked. Add `*.pth` to `.gitignore` and use LFS or releases if checkpoints need sharing.
+21. **14 `.pth` files (about 6.6 MB each) are committed in `backend/`,** and the notebook wrote another `model_checkpoint.pth` (epoch 379) into the repo root, currently untracked. Add `*.pth` to `.gitignore` and use LFS or releases if checkpoints need sharing.
 22. **The notebook and the backend have diverged.** The notebook has a different architecture, no preprocessing, a different loader and a different checkpoint format. Its 100% result on synthetic data shouldn't be cited as model performance.
 23. **No tests anywhere** for parsing, windowing or preprocessing, which is exactly where items 2, 3, 6 and 7 live.
-24. `weights_only=False` on every `torch.load` (`model.py:578`, `:633`): unpickling arbitrary checkpoint files. Low risk today, but worth noting.
+24. `weights_only=False` on every `torch.load` (`model.py:580`, `:635`): unpickling arbitrary checkpoint files. Low risk today, but worth noting.
 
 ---
 
@@ -203,5 +206,17 @@ Each item is labelled **Verified** (I ran it), **Code** (confirmed by reading th
 3. Error out instead of falling back to simulated data (#5). Persist and restore `best_val_loss` (#10).
 4. Resample properly: either keep 125 Hz and crop or pad to a fixed length, or use `scipy.signal.resample_poly`. Then recompute `_FREQ_BANDS` and the kernel sizes (#7).
 5. Split by trial or session with a fixed seed, and report validation accuracy (#10, #11).
-6. Implement `delete_checkpoint` (#12) and reject empty loads (#13).
+6. ~~Implement `delete_checkpoint` (#12)~~ (done; add the backend guard during training) and reject empty loads (#13).
 7. Get real recordings through the pipeline, run `scripts/parse_session.py` to check sample rate and gaps, and retrain. The current checkpoints are at chance (#4).
+
+---
+
+## 7. Changelog
+
+**2026-12-01**: checked against `a36f6db` (four new upstream commits since `837139d`).
+- `1b2b3b6` *Fix negative-stride error in EEG preprocessing*: real-data training no longer crashes after preprocessing. Added the crash to §1b and reframed #4 and #5, since the committed checkpoints never went through the full real-data pipeline.
+- `a2a6243` *Completed Session Delete Button* and PR #54: `delete_checkpoint` is implemented, so #12 is mostly fixed and §6 step 6 is updated.
+- `4854000` *Update training_service.py*: no effect on the findings.
+- `model.py` line references after line 418 moved down by 2 and are updated. `training_service.py` references didn't move.
+- Corrections to the original notes: 14 `.pth` files are tracked, not 12 (#16, #21), and the notebook outputs cited in §1d exist only in the uncommitted local copy.
+- Still open: #1, #2, #3, #5, #10 and everything else not marked ✅.
